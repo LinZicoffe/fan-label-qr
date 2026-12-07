@@ -20,10 +20,11 @@ public sealed class CameraOption
 
 public sealed class ScanUpdate
 {
-    public ScanUpdate(Mat preview, FocusUpdate? focus = null)
+    public ScanUpdate(Mat preview, FocusUpdate? focus = null, int focusRegionVersion = 0)
     {
         Preview = preview;
         Focus = focus;
+        FocusRegionVersion = focusRegionVersion;
     }
 
     /// <summary>
@@ -35,6 +36,11 @@ public sealed class ScanUpdate
     /// 对焦辅助的结果，关闭对焦辅助时为 null。调用方获得所有权，用完后必须释放。
     /// </summary>
     public FocusUpdate? Focus { get; }
+
+    /// <summary>
+    /// 生成本帧对焦结果时对应的手动区域版本号，用于界面跳过切换前的旧结果。
+    /// </summary>
+    public int FocusRegionVersion { get; }
 }
 
 public sealed class CameraQrService
@@ -45,8 +51,11 @@ public sealed class CameraQrService
     private static bool _sdkReady;
 
     private readonly object _frameLock = new();
+    private readonly object _focusRegionLock = new();
     private Mat? _latestFrame;
     private Mat? _grabBuffer;
+    private Rect2f? _manualFocusRegion;
+    private int _focusRegionVersion;
     private volatile bool _focusAssist;
     private volatile bool _lockExposure;
 
@@ -66,6 +75,19 @@ public sealed class CameraQrService
     {
         get => _lockExposure;
         set => _lockExposure = value;
+    }
+
+    /// <summary>
+    /// 设置或清除手动指定的对焦辅助区域（归一化坐标 0~1）。
+    /// 返回递增后的版本号，供界面跳过切换前已排队的旧对焦结果。界面线程写，取流线程读。
+    /// </summary>
+    public int SetManualFocusRegion(Rect2f? region)
+    {
+        lock (_focusRegionLock)
+        {
+            _manualFocusRegion = region;
+            return ++_focusRegionVersion;
+        }
     }
 
     public static IReadOnlyList<CameraOption> ProbeCameras()
@@ -189,13 +211,21 @@ public sealed class CameraQrService
                 try
                 {
                     display = CreatePreview(color);
+                    Rect2f? manualRegion;
+                    int focusRegionVersion;
+                    lock (_focusRegionLock)
+                    {
+                        manualRegion = _manualFocusRegion;
+                        focusRegionVersion = _focusRegionVersion;
+                    }
+
                     if (_focusAssist)
                     {
-                        focus = assessor.Measure(color, display);
+                        focus = assessor.Measure(color, display, manualRegion);
                     }
 
                     // 两块 Mat 从这里起归接收方所有。
-                    publish(new ScanUpdate(display, focus));
+                    publish(new ScanUpdate(display, focus, focusRegionVersion));
                     display = null;
                     focus = null;
                 }

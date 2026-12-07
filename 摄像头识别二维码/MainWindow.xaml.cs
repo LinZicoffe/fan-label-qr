@@ -3,6 +3,7 @@ using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -36,9 +37,17 @@ public partial class MainWindow : FluentWindow
     private double _focusBestSize;
     private WriteableBitmap? _previewBitmap;
     private WriteableBitmap? _focusBitmap;
+    private Rect2f? _manualFocusRegion;
+    private int _focusRegionVersion;
+    private Rect2f? _lastFocusSampleRegion;
+    private bool _lastFocusTracked;
+    private bool _isDraggingFocus;
+    private System.Windows.Point _focusDragStart;
+    private System.Windows.Rect _focusDragImageRect;
 
     // 找不到铭牌时清晰度按画面中心计算，用这个值代替铭牌大小，避免最佳值每帧都被重置。
     private const double UnknownLabelSize = 1;
+    private const double MinFocusDragDistance = 8;
 
     public MainWindow()
     {
@@ -77,8 +86,9 @@ public partial class MainWindow : FluentWindow
         }
 
         _announcedSize = false;
-        _focusBestScore = 0;
-        _focusBestSize = 0;
+        _lastFocusSampleRegion = null;
+        CancelFocusDrag();
+        ClearManualFocusRegion(announce: false);
         _scanCts?.Dispose();
         _scanCts = new CancellationTokenSource();
         var token = _scanCts.Token;
@@ -196,6 +206,8 @@ public partial class MainWindow : FluentWindow
 
         _recognizing = true;
         _holdPreview = true;
+        CancelFocusDrag();
+        FocusCanvas.Cursor = null;
         ResumeButton.IsEnabled = true;
         CaptureButton.IsEnabled = false;
         try
@@ -277,7 +289,10 @@ public partial class MainWindow : FluentWindow
         FocusPanel.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         if (!visible)
         {
+            CancelFocusDrag();
+            FocusCanvas.Cursor = null;
             FocusOutline.Visibility = Visibility.Collapsed;
+            _lastFocusSampleRegion = null;
         }
     }
 
@@ -292,10 +307,15 @@ public partial class MainWindow : FluentWindow
 
         SyncCameraOptions();
         var assist = FocusAssistSwitch.IsChecked == true;
+        if (!assist)
+        {
+            ClearManualFocusRegion(announce: false);
+        }
+
         SetStatus(
             assist ? "对焦辅助已打开" : "对焦辅助已关闭",
             assist
-                ? "放大窗显示取样处的原始像素。清晰度越大越清晰，70 以上识别比较稳妥；转对焦环时找最高点。"
+                ? "放大窗显示取样处的画面和清晰度。越大越清晰，70 以上识别比较稳妥；在画面上左键拖框可手动指定区域，右键恢复自动。"
                 : "预览画面不再显示取样框和放大窗。",
             InfoBarSeverity.Informational);
     }
@@ -452,7 +472,10 @@ public partial class MainWindow : FluentWindow
                         {
                             NoteFrameSize(update.Preview.Width, update.Preview.Height);
                             ShowMat(update.Preview);
-                            ShowFocus(update.Focus);
+                            if (update.FocusRegionVersion == _focusRegionVersion)
+                            {
+                                ShowFocus(update.Focus);
+                            }
                         }
                     }
                     catch (Exception ex)
@@ -534,12 +557,13 @@ public partial class MainWindow : FluentWindow
         return current;
     }
 
-    // 对焦辅助：显示取样处的原始像素和清晰度。最佳值用来找对焦环的最高点；
-    // 铭牌大小变了说明距离变了，不同距离的清晰度不能互比，要重新计最佳值。
+    // 对焦辅助：显示取样处的局部画面和清晰度。最佳值用来找对焦环的最高点；
+    // 自动模式下铭牌大小变了说明距离变了，不同距离的清晰度不能互比，要重新计最佳值。
     private void ShowFocus(FocusUpdate? focus)
     {
-        if (focus is null)
+        if (focus is null || FocusAssistSwitch.IsChecked != true)
         {
+            _lastFocusSampleRegion = null;
             FocusOutline.Visibility = Visibility.Collapsed;
             return;
         }
@@ -552,7 +576,9 @@ public partial class MainWindow : FluentWindow
         FocusScoreText.Text = $"清晰度 {focus.Score:F0}";
         FocusScoreText.Foreground = (Brush)FindResource(focus.Score >= 70 ? "GoodBrush" : "WarnBrush");
 
-        var size = focus.LabelRegion?.Width ?? UnknownLabelSize;
+        var size = focus.IsManual
+            ? focus.SampleRegion.Width
+            : focus.LabelRegion?.Width ?? UnknownLabelSize;
         if (_focusBestSize <= 0 || Math.Abs(size - _focusBestSize) > _focusBestSize * 0.15)
         {
             _focusBestScore = focus.Score;
@@ -565,18 +591,29 @@ public partial class MainWindow : FluentWindow
 
         FocusBestText.Text = $"最佳 {_focusBestScore:F0}";
         FocusBarFill.Width = _focusBestScore > 0 ? FocusBarTrack.ActualWidth * focus.Score / _focusBestScore : 0;
-        PlaceFocusOutline(focus.SampleRegion, focus.LabelRegion is not null);
+        var tracked = focus.IsManual || focus.LabelRegion is not null;
+        _lastFocusSampleRegion = focus.SampleRegion;
+        _lastFocusTracked = tracked;
+        if (!_isDraggingFocus)
+        {
+            PlaceFocusOutline(focus.SampleRegion, tracked);
+        }
     }
 
-    // 取样框要贴在缩放后的预览画面上：Image 用 Uniform 拉伸，先算出画面实际显示的位置和大小。
-    private void PlaceFocusOutline(Rect2f region, bool tracked)
+    // 算出预览画面实际显示在 FocusCanvas 里的矩形位置。
+    // Image 用 Uniform 拉伸时，WPF 会把 PreviewImage 缩成画面比例并居中摆在父 Grid 里，
+    // 四周留出的黑边属于父 Grid / FocusCanvas 而不在 PreviewImage 内部；
+    // 必须用 TranslatePoint 把 PreviewImage 原点换算到 FocusCanvas 坐标系，蓝框和画框才不会偏移一个黑边宽度。
+    private bool TryGetPreviewImageRect(out System.Windows.Rect imageRect)
     {
         if (PreviewImage.Source is not BitmapSource bitmap
             || PreviewImage.ActualWidth <= 0
-            || PreviewImage.ActualHeight <= 0)
+            || PreviewImage.ActualHeight <= 0
+            || bitmap.PixelWidth <= 0
+            || bitmap.PixelHeight <= 0)
         {
-            FocusOutline.Visibility = Visibility.Collapsed;
-            return;
+            imageRect = System.Windows.Rect.Empty;
+            return false;
         }
 
         var scale = Math.Min(
@@ -584,16 +621,269 @@ public partial class MainWindow : FluentWindow
             PreviewImage.ActualHeight / bitmap.PixelHeight);
         var shownWidth = bitmap.PixelWidth * scale;
         var shownHeight = bitmap.PixelHeight * scale;
-        FocusOutline.Width = Math.Max(4, region.Width * shownWidth);
-        FocusOutline.Height = Math.Max(3, region.Height * shownHeight);
-        System.Windows.Controls.Canvas.SetLeft(
-            FocusOutline,
-            (PreviewImage.ActualWidth - shownWidth) / 2 + region.X * shownWidth);
-        System.Windows.Controls.Canvas.SetTop(
-            FocusOutline,
-            (PreviewImage.ActualHeight - shownHeight) / 2 + region.Y * shownHeight);
+        var origin = PreviewImage.TranslatePoint(new System.Windows.Point(0, 0), FocusCanvas);
+        var left = origin.X + (PreviewImage.ActualWidth - shownWidth) / 2;
+        var top = origin.Y + (PreviewImage.ActualHeight - shownHeight) / 2;
+        imageRect = new System.Windows.Rect(left, top, shownWidth, shownHeight);
+        return shownWidth > 0 && shownHeight > 0;
+    }
+
+    // 取样框要贴在缩放后的预览画面上，按 TryGetPreviewImageRect 算出的实际画面区域定位。
+    private void PlaceFocusOutline(Rect2f region, bool tracked)
+    {
+        if (!TryGetPreviewImageRect(out var imageRect))
+        {
+            FocusOutline.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        FocusOutline.Width = Math.Max(4, region.Width * imageRect.Width);
+        FocusOutline.Height = Math.Max(3, region.Height * imageRect.Height);
+        System.Windows.Controls.Canvas.SetLeft(FocusOutline, imageRect.X + region.X * imageRect.Width);
+        System.Windows.Controls.Canvas.SetTop(FocusOutline, imageRect.Y + region.Y * imageRect.Height);
         FocusOutline.Stroke = (Brush)FindResource(tracked ? "TrackedBrush" : "WarnBrush");
         FocusOutline.Visibility = Visibility.Visible;
+    }
+
+    private bool CanSelectFocusRegion()
+    {
+        return _scanTask is { IsCompleted: false }
+            && !_holdPreview
+            && FocusAssistSwitch.IsChecked == true;
+    }
+
+    private void FocusCanvas_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (!CanSelectFocusRegion() || !TryGetPreviewImageRect(out var imageRect))
+        {
+            return;
+        }
+
+        var position = e.GetPosition(FocusCanvas);
+        if (!imageRect.Contains(position))
+        {
+            return;
+        }
+
+        _isDraggingFocus = true;
+        _focusDragStart = position;
+        _focusDragImageRect = imageRect;
+        FocusOutline.Visibility = Visibility.Collapsed;
+        FocusDragOutline.Visibility = Visibility.Collapsed;
+        FocusCanvas.CaptureMouse();
+        e.Handled = true;
+    }
+
+    private void FocusCanvas_MouseMove(object sender, MouseEventArgs e)
+    {
+        var position = e.GetPosition(FocusCanvas);
+        if (_isDraggingFocus)
+        {
+            var dragRect = BuildDragRect(_focusDragStart, ClampToRect(position, _focusDragImageRect));
+            if (dragRect.Width >= 2 || dragRect.Height >= 2)
+            {
+                System.Windows.Controls.Canvas.SetLeft(FocusDragOutline, dragRect.X);
+                System.Windows.Controls.Canvas.SetTop(FocusDragOutline, dragRect.Y);
+                FocusDragOutline.Width = dragRect.Width;
+                FocusDragOutline.Height = dragRect.Height;
+                FocusDragOutline.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                FocusDragOutline.Visibility = Visibility.Collapsed;
+            }
+
+            return;
+        }
+
+        UpdateFocusCanvasCursor(position);
+    }
+
+    private void FocusCanvas_MouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isDraggingFocus)
+        {
+            return;
+        }
+
+        var end = ClampToRect(e.GetPosition(FocusCanvas), _focusDragImageRect);
+        var dragRect = BuildDragRect(_focusDragStart, end);
+        var imageRect = _focusDragImageRect;
+        _isDraggingFocus = false;
+        FocusDragOutline.Visibility = Visibility.Collapsed;
+        if (FocusCanvas.IsMouseCaptured)
+        {
+            FocusCanvas.ReleaseMouseCapture();
+        }
+
+        e.Handled = true;
+        if (dragRect.Width < MinFocusDragDistance || dragRect.Height < MinFocusDragDistance)
+        {
+            RestoreLastFocusOutline();
+            return;
+        }
+
+        var normalized = new Rect2f(
+            (float)((dragRect.X - imageRect.X) / imageRect.Width),
+            (float)((dragRect.Y - imageRect.Y) / imageRect.Height),
+            (float)(dragRect.Width / imageRect.Width),
+            (float)(dragRect.Height / imageRect.Height));
+        ApplyManualFocusRegion(normalized);
+    }
+
+    private void FocusCanvas_MouseRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_isDraggingFocus)
+        {
+            CancelFocusDrag();
+            e.Handled = true;
+            return;
+        }
+
+        if (_manualFocusRegion is not null && CanSelectFocusRegion())
+        {
+            ClearManualFocusRegion(announce: true);
+            e.Handled = true;
+        }
+    }
+
+    private void FocusCanvas_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (!_isDraggingFocus)
+        {
+            FocusCanvas.Cursor = null;
+        }
+    }
+
+    private void FocusCanvas_LostMouseCapture(object sender, MouseEventArgs e)
+    {
+        if (_isDraggingFocus)
+        {
+            CancelFocusDrag();
+        }
+    }
+
+    private void MainWindow_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && _isDraggingFocus)
+        {
+            CancelFocusDrag();
+            e.Handled = true;
+        }
+    }
+
+    private void ResetFocusRegionButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_manualFocusRegion is not null)
+        {
+            ClearManualFocusRegion(announce: true);
+        }
+    }
+
+    private void PreviewImage_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (_isDraggingFocus)
+        {
+            CancelFocusDrag();
+            return;
+        }
+
+        RestoreLastFocusOutline();
+    }
+
+    private void ApplyManualFocusRegion(Rect2f region)
+    {
+        _manualFocusRegion = region;
+        _focusRegionVersion = _scanner.SetManualFocusRegion(region);
+        _focusBestScore = 0;
+        _focusBestSize = 0;
+        _lastFocusSampleRegion = region;
+        _lastFocusTracked = true;
+        UpdateFocusModeUi();
+        PlaceFocusOutline(region, tracked: true);
+        SetStatus(
+            "已手动框选对焦区域",
+            "放大窗与清晰度已按所画区域计算。右键画面或点「恢复自动」可切回自动寻标。",
+            InfoBarSeverity.Informational);
+    }
+
+    private void ClearManualFocusRegion(bool announce)
+    {
+        var hadManual = _manualFocusRegion is not null;
+        _manualFocusRegion = null;
+        _focusRegionVersion = _scanner.SetManualFocusRegion(null);
+        _focusBestScore = 0;
+        _focusBestSize = 0;
+        UpdateFocusModeUi();
+        if (announce && hadManual)
+        {
+            SetStatus(
+                "已恢复自动对焦区域",
+                "对焦辅助将重新自动寻找铭牌。在画面上按住左键拖框可再次手动指定。",
+                InfoBarSeverity.Informational);
+        }
+    }
+
+    private void UpdateFocusModeUi()
+    {
+        var manual = _manualFocusRegion is not null;
+        ResetFocusRegionButton.Visibility = manual ? Visibility.Visible : Visibility.Collapsed;
+        FocusModeText.Text = manual ? "手动区域（右键可恢复）" : "左键拖框可指定放大区域";
+    }
+
+    private void CancelFocusDrag()
+    {
+        if (!_isDraggingFocus)
+        {
+            FocusDragOutline.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        _isDraggingFocus = false;
+        FocusDragOutline.Visibility = Visibility.Collapsed;
+        if (FocusCanvas.IsMouseCaptured)
+        {
+            FocusCanvas.ReleaseMouseCapture();
+        }
+
+        RestoreLastFocusOutline();
+    }
+
+    private void RestoreLastFocusOutline()
+    {
+        if (_lastFocusSampleRegion is { } region
+            && FocusPanel.Visibility == Visibility.Visible
+            && FocusAssistSwitch.IsChecked == true)
+        {
+            PlaceFocusOutline(region, _lastFocusTracked);
+        }
+        else
+        {
+            FocusOutline.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void UpdateFocusCanvasCursor(System.Windows.Point position)
+    {
+        FocusCanvas.Cursor = CanSelectFocusRegion()
+            && TryGetPreviewImageRect(out var imageRect)
+            && imageRect.Contains(position)
+            ? Cursors.Cross
+            : null;
+    }
+
+    private static System.Windows.Point ClampToRect(System.Windows.Point point, System.Windows.Rect rect)
+    {
+        return new System.Windows.Point(
+            Math.Clamp(point.X, rect.Left, rect.Right),
+            Math.Clamp(point.Y, rect.Top, rect.Bottom));
+    }
+
+    private static System.Windows.Rect BuildDragRect(System.Windows.Point start, System.Windows.Point end)
+    {
+        var x = Math.Min(start.X, end.X);
+        var y = Math.Min(start.Y, end.Y);
+        return new System.Windows.Rect(x, y, Math.Abs(end.X - start.X), Math.Abs(end.Y - start.Y));
     }
 
     private void ReplaceResults(IReadOnlyList<PhotoQrHit> codes)
@@ -616,6 +906,10 @@ public partial class MainWindow : FluentWindow
         if (running)
         {
             _holdPreview = false;
+        }
+        else
+        {
+            ClearManualFocusRegion(announce: false);
         }
 
         UpdateFocusPanel(running);
