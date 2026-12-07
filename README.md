@@ -4,7 +4,7 @@
 
 当前版本：V0.1.0
 
-> **测试阶段：** 本项目正在测试，不建议直接使用。相机参数、识别效果和安装步骤都还可能变化。欢迎通过 [Issues](https://github.com/LinZicoffe/摄像头识别二维码/issues) 提出建议和遇到的问题。
+> **测试阶段：** 本项目正在测试，不建议直接使用。相机参数、识别效果和安装步骤都还可能变化。欢迎通过 [Issues](https://github.com/LinZicoffe/fan-label-qr/issues) 提出建议和遇到的问题。
 
 ## 项目特性和功能
 
