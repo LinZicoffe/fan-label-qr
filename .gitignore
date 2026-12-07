@@ -1,0 +1,24 @@
+# 构建产物
+[Bb]in/
+[Oo]bj/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Python 虚拟环境和缓存
+.venv/
+__pycache__/
+*.pyc
+
+# 本地工具状态
+.mimosa/
+
+# 超过 GitHub 单文件限制的打包备份
+fan-label-recognition.zip
+
+# 运行时拍摄的照片和调试录像
+程序保存的照片/
+fan-label-recognition/pic/
+*.mp4
