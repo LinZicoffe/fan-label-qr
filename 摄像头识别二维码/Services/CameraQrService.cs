@@ -109,6 +109,8 @@ public sealed class ScanUpdate
 public sealed class CameraQrService
 {
     private const int PreviewWidth = 1600;
+    private const uint FastGigEEnumTimeoutMs = 250;
+    private const uint FallbackGigEEnumTimeoutMs = 1000;
     private const int DisconnectTimeoutLimit = 5;
     private const int MaxReconnectAttempts = 5;
     private const int ReconnectDelayMs = 2000;
@@ -200,12 +202,7 @@ public sealed class CameraQrService
     public static IReadOnlyList<CameraOption> ProbeCameras()
     {
         EnsureSdk();
-        DeviceEnumerator.SetGigEDeviceEnumTimeout(3000);
-        var result = DeviceEnumerator.EnumDevices(DeviceTLayerType.MvGigEDevice, out var devices);
-        if (result != MvError.MV_OK)
-        {
-            throw new InvalidOperationException($"枚举海康相机失败，错误码 0x{result:X8}。");
-        }
+        var devices = EnumGigEDevices();
 
         var options = new List<CameraOption>();
         foreach (var device in devices)
@@ -220,6 +217,31 @@ public sealed class CameraQrService
         }
 
         return options;
+    }
+
+    // SetGigEDeviceEnumTimeout 是按每张网卡分别等待的；在装有虚拟机/VPN 虚拟网卡的电脑上，
+    // 直接设 3000ms 会被乘以网卡数量导致卡住二十多秒。先用短超时快速扫描，没找到再延长超时补扫一次。
+    private static List<IDeviceInfo> EnumGigEDevices()
+    {
+        var devices = EnumGigEDevicesOnce(FastGigEEnumTimeoutMs);
+        if (devices.Count == 0)
+        {
+            devices = EnumGigEDevicesOnce(FallbackGigEEnumTimeoutMs);
+        }
+
+        return devices;
+    }
+
+    private static List<IDeviceInfo> EnumGigEDevicesOnce(uint timeoutMs)
+    {
+        DeviceEnumerator.SetGigEDeviceEnumTimeout(timeoutMs);
+        var result = DeviceEnumerator.EnumDevices(DeviceTLayerType.MvGigEDevice, out var devices);
+        if (result != MvError.MV_OK)
+        {
+            throw new InvalidOperationException($"枚举海康相机失败，错误码 0x{result:X8}。");
+        }
+
+        return devices;
     }
 
     public Mat? CopyLatestFrame()
@@ -516,12 +538,7 @@ public sealed class CameraQrService
 
     private static IDevice OpenDevice(string serialNumber)
     {
-        DeviceEnumerator.SetGigEDeviceEnumTimeout(3000);
-        var result = DeviceEnumerator.EnumDevices(DeviceTLayerType.MvGigEDevice, out var devices);
-        if (result != MvError.MV_OK)
-        {
-            throw new InvalidOperationException($"枚举海康相机失败，错误码 0x{result:X8}。");
-        }
+        var devices = EnumGigEDevices();
 
         var info = devices.FirstOrDefault(device => device.SerialNumber == serialNumber)
             ?? throw new InvalidOperationException("没有找到所选海康相机。请确认网线已连接，并用刷新重新搜索。");
