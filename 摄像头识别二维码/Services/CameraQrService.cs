@@ -29,13 +29,60 @@ public sealed class CameraOption
 /// </summary>
 public sealed record CameraNotice(string Title, string Message, bool IsWarning = false);
 
+/// <summary>
+/// 相机单个浮点节点的实时读数与合法范围。
+/// </summary>
+public readonly record struct FloatParameterInfo(float Value, float Min, float Max, bool Available);
+
+/// <summary>
+/// 从相机读回的一组实时画质参数，用于界面显示与手动接管。
+/// </summary>
+public sealed class CameraParameterSnapshot
+{
+    public CameraParameterSnapshot(
+        ExposureControlMode exposureMode,
+        FloatParameterInfo exposureTime,
+        FloatParameterInfo gain,
+        bool gammaEnabled,
+        FloatParameterInfo gamma,
+        int controlVersion)
+    {
+        ExposureMode = exposureMode;
+        ExposureTime = exposureTime;
+        Gain = gain;
+        GammaEnabled = gammaEnabled;
+        Gamma = gamma;
+        ControlVersion = controlVersion;
+    }
+
+    public ExposureControlMode ExposureMode { get; }
+
+    public FloatParameterInfo ExposureTime { get; }
+
+    public FloatParameterInfo Gain { get; }
+
+    public bool GammaEnabled { get; }
+
+    public FloatParameterInfo Gamma { get; }
+
+    /// <summary>
+    /// 生成本快照时已应用的控制版本号，界面可用它跳过滑块拖动期间的旧读数。
+    /// </summary>
+    public int ControlVersion { get; }
+}
+
 public sealed class ScanUpdate
 {
-    public ScanUpdate(Mat preview, FocusUpdate? focus = null, int focusRegionVersion = 0)
+    public ScanUpdate(
+        Mat preview,
+        FocusUpdate? focus = null,
+        int focusRegionVersion = 0,
+        CameraParameterSnapshot? parameters = null)
     {
         Preview = preview;
         Focus = focus;
         FocusRegionVersion = focusRegionVersion;
+        Parameters = parameters;
     }
 
     /// <summary>
@@ -52,6 +99,11 @@ public sealed class ScanUpdate
     /// 生成本帧对焦结果时对应的手动区域版本号，用于界面跳过切换前的旧结果。
     /// </summary>
     public int FocusRegionVersion { get; }
+
+    /// <summary>
+    /// 相机当前的曝光、增益与 Gamma 实时参数。
+    /// </summary>
+    public CameraParameterSnapshot? Parameters { get; }
 }
 
 public sealed class CameraQrService
@@ -60,6 +112,7 @@ public sealed class CameraQrService
     private const int DisconnectTimeoutLimit = 5;
     private const int MaxReconnectAttempts = 5;
     private const int ReconnectDelayMs = 2000;
+    private const int ParameterRefreshIntervalMs = 500;
     private const string RuntimeEnvName = "MVCAM_COMMON_RUNENV";
 
     private static readonly object SdkLock = new();
@@ -67,12 +120,28 @@ public sealed class CameraQrService
 
     private readonly object _frameLock = new();
     private readonly object _focusRegionLock = new();
+    private readonly object _controlLock = new();
     private Mat? _latestFrame;
     private Mat? _grabBuffer;
     private Rect2f? _manualFocusRegion;
     private int _focusRegionVersion;
+    private CameraControlState _controlState = new(
+        ExposureControlMode.Auto,
+        null,
+        null,
+        false,
+        CameraSettings.DefaultGamma,
+        0);
+    private int _controlVersion;
     private volatile bool _focusAssist;
-    private volatile bool _lockExposure;
+
+    private sealed record CameraControlState(
+        ExposureControlMode ExposureMode,
+        float? ExposureTimeUs,
+        float? GainDb,
+        bool GammaEnabled,
+        float Gamma,
+        int RemeterGeneration);
 
     /// <summary>
     /// 是否让每帧预览附带对焦辅助的结果。界面线程写，取流线程读。
@@ -84,12 +153,59 @@ public sealed class CameraQrService
     }
 
     /// <summary>
-    /// 是否锁定曝光：锁定时相机自动测光一次，之后曝光和增益保持不变。界面线程写，取流线程读。
+    /// 兼容旧开关的便捷属性：true 表示锁定曝光，false 表示连续自动。
     /// </summary>
     public bool LockExposure
     {
-        get => _lockExposure;
-        set => _lockExposure = value;
+        get
+        {
+            lock (_controlLock)
+            {
+                return _controlState.ExposureMode == ExposureControlMode.Locked;
+            }
+        }
+        set
+        {
+            lock (_controlLock)
+            {
+                var mode = value ? ExposureControlMode.Locked : ExposureControlMode.Auto;
+                var remeter = value ? _controlState.RemeterGeneration + 1 : _controlState.RemeterGeneration;
+                _controlState = _controlState with { ExposureMode = mode, RemeterGeneration = remeter };
+                _controlVersion++;
+            }
+        }
+    }
+
+    /// <summary>
+    /// 更新期望的相机曝光、增益与 Gamma 控制参数，返回递增后的版本号。
+    /// 界面线程写，取流线程在下一帧应用到相机（未在预览时在开始预览时生效）。
+    /// </summary>
+    public int UpdateCameraControl(
+        ExposureControlMode exposureMode,
+        float? exposureTimeUs,
+        float? gainDb,
+        bool gammaEnabled,
+        float gamma,
+        bool triggerRemeter = false)
+    {
+        lock (_controlLock)
+        {
+            var remeter = _controlState.RemeterGeneration;
+            if (exposureMode == ExposureControlMode.Locked
+                && (triggerRemeter || _controlState.ExposureMode != ExposureControlMode.Locked))
+            {
+                remeter++;
+            }
+
+            _controlState = new CameraControlState(
+                exposureMode,
+                exposureTimeUs,
+                gainDb,
+                gammaEnabled,
+                Math.Clamp(gamma, CameraSettings.MinGamma, CameraSettings.MaxGamma),
+                remeter);
+            return ++_controlVersion;
+        }
     }
 
     /// <summary>
@@ -269,9 +385,11 @@ public sealed class CameraQrService
                 started = true;
                 var emptyReads = 0;
                 var lastPreview = DateTime.MinValue;
+                var lastParamRead = DateTime.MinValue;
                 var assessor = new FocusAssessor();
-                var locked = _lockExposure;
-                ApplyExposure(device, locked);
+                var appliedVersion = -1;
+                CameraControlState? lastApplied = null;
+                CameraParameterSnapshot? latestParameters = null;
 
                 while (!cancellationToken.IsCancellationRequested)
                 {
@@ -280,10 +398,27 @@ public sealed class CameraQrService
                         return true;
                     }
 
-                    if (_lockExposure != locked)
+                    CameraControlState desiredControl;
+                    int desiredVersion;
+                    lock (_controlLock)
                     {
-                        locked = _lockExposure;
-                        ApplyExposure(device, locked);
+                        desiredControl = _controlState;
+                        desiredVersion = _controlVersion;
+                    }
+
+                    if (desiredVersion != appliedVersion)
+                    {
+                        ApplyCameraControl(device, desiredControl, lastApplied);
+                        lastApplied = desiredControl;
+                        appliedVersion = desiredVersion;
+                        latestParameters = ReadParameterSnapshot(device, desiredControl.ExposureMode, appliedVersion);
+                        lastParamRead = DateTime.UtcNow;
+                    }
+                    else if ((DateTime.UtcNow - lastParamRead).TotalMilliseconds >= ParameterRefreshIntervalMs
+                        && lastApplied is not null)
+                    {
+                        latestParameters = ReadParameterSnapshot(device, lastApplied.ExposureMode, appliedVersion);
+                        lastParamRead = DateTime.UtcNow;
                     }
 
                     var grabbed = grabber.GetImageBuffer(1000, out var frame);
@@ -363,7 +498,7 @@ public sealed class CameraQrService
                         }
 
                         // 两块 Mat 从这里起归接收方所有。
-                        publish(new ScanUpdate(display, focus, focusRegionVersion));
+                        publish(new ScanUpdate(display, focus, focusRegionVersion, latestParameters));
                         display = null;
                         focus = null;
                     }
@@ -509,12 +644,147 @@ public sealed class CameraQrService
         }
     }
 
-    // 连续自动曝光会随画面里亮背景的多少起伏；锁定时让相机自动测光一次，然后保持这组曝光和增益。
-    private static void ApplyExposure(IDevice device, bool locked)
+    private static void TrySetBool(IDevice device, string key, bool value)
     {
-        var mode = locked ? "Once" : "Continuous";
-        TrySet(device, "ExposureAuto", mode);
-        TrySet(device, "GainAuto", mode);
+        try
+        {
+            device.Parameters.SetBoolValue(key, value);
+        }
+        catch (MvException)
+        {
+        }
+    }
+
+    private static void TrySetFloatClamped(IDevice device, string key, float value)
+    {
+        if (!float.IsFinite(value))
+        {
+            return;
+        }
+
+        try
+        {
+            var clamped = value;
+            if (device.Parameters.GetFloatValue(key, out var info) == MvError.MV_OK)
+            {
+                clamped = Math.Clamp(value, info.Min, info.Max);
+            }
+
+            device.Parameters.SetFloatValue(key, clamped);
+        }
+        catch (MvException)
+        {
+        }
+    }
+
+    private static FloatParameterInfo TryReadFloat(IDevice device, string key)
+    {
+        try
+        {
+            if (device.Parameters.GetFloatValue(key, out var info) == MvError.MV_OK)
+            {
+                return new FloatParameterInfo(info.CurValue, info.Min, info.Max, Available: true);
+            }
+        }
+        catch (MvException)
+        {
+        }
+
+        return new FloatParameterInfo(0, 0, 0, Available: false);
+    }
+
+    private static bool TryReadBool(IDevice device, string key)
+    {
+        try
+        {
+            if (device.Parameters.GetBoolValue(key, out var value) == MvError.MV_OK)
+            {
+                return value;
+            }
+        }
+        catch (MvException)
+        {
+        }
+
+        return false;
+    }
+
+    // 统一应用曝光模式、手动曝光/增益和 Gamma：
+    // 1. 仅在刚切入「锁定」或用户主动点「重新测光」时才触发 Once，避免调 Gamma 时意外重新测光；
+    // 2. 手动模式先关闭自动曝光/自动增益，再把目标值钳位到相机合法范围内写入；
+    // 3. 开启 Gamma 时优先尝试切到 User 模式，再写入目标 Gamma 曲线值。
+    private static void ApplyCameraControl(
+        IDevice device,
+        CameraControlState desired,
+        CameraControlState? previous)
+    {
+        var modeChanged = previous is null || previous.ExposureMode != desired.ExposureMode;
+        switch (desired.ExposureMode)
+        {
+            case ExposureControlMode.Auto:
+                if (modeChanged)
+                {
+                    TrySet(device, "ExposureAuto", "Continuous");
+                    TrySet(device, "GainAuto", "Continuous");
+                }
+
+                break;
+
+            case ExposureControlMode.Locked:
+                if (modeChanged || previous!.RemeterGeneration != desired.RemeterGeneration)
+                {
+                    TrySet(device, "ExposureAuto", "Once");
+                    TrySet(device, "GainAuto", "Once");
+                }
+
+                break;
+
+            case ExposureControlMode.Manual:
+                if (modeChanged)
+                {
+                    TrySet(device, "ExposureAuto", "Off");
+                    TrySet(device, "GainAuto", "Off");
+                }
+
+                if (desired.ExposureTimeUs is { } exposureUs
+                    && (modeChanged || previous?.ExposureTimeUs != exposureUs))
+                {
+                    TrySetFloatClamped(device, "ExposureTime", exposureUs);
+                }
+
+                if (desired.GainDb is { } gainDb
+                    && (modeChanged || previous?.GainDb != gainDb))
+                {
+                    TrySetFloatClamped(device, "Gain", gainDb);
+                }
+
+                break;
+        }
+
+        var gammaToggleChanged = previous is null || previous.GammaEnabled != desired.GammaEnabled;
+        var gammaValueChanged = previous is null || Math.Abs(previous.Gamma - desired.Gamma) > 0.001f;
+        if (gammaToggleChanged)
+        {
+            TrySetBool(device, "GammaEnable", desired.GammaEnabled);
+        }
+
+        if (desired.GammaEnabled && (gammaToggleChanged || gammaValueChanged))
+        {
+            TrySet(device, "GammaSelector", "User");
+            TrySetFloatClamped(device, "Gamma", desired.Gamma);
+        }
+    }
+
+    private static CameraParameterSnapshot ReadParameterSnapshot(
+        IDevice device,
+        ExposureControlMode mode,
+        int controlVersion)
+    {
+        var exposure = TryReadFloat(device, "ExposureTime");
+        var gain = TryReadFloat(device, "Gain");
+        var gammaEnabled = TryReadBool(device, "GammaEnable");
+        var gamma = TryReadFloat(device, "Gamma");
+        return new CameraParameterSnapshot(mode, exposure, gain, gammaEnabled, gamma, controlVersion);
     }
 
     // 取流缓冲整段预览只分配一次。每帧 new 一张 5120×3840 的图会把内存回收打满，预览就一卡一卡的。
