@@ -7,16 +7,27 @@ namespace 摄像头识别二维码.Services;
 
 public sealed class CameraOption
 {
-    public CameraOption(string serialNumber, string name)
+    public CameraOption(string serialNumber, string name, bool isAccessible = true)
     {
         SerialNumber = serialNumber;
         Name = name;
+        IsAccessible = isAccessible;
     }
 
     public string SerialNumber { get; }
 
     public string Name { get; }
+
+    /// <summary>
+    /// 枚举时是否可独占打开；为 false 通常表示已被 MVS 客户端或其他程序占用。
+    /// </summary>
+    public bool IsAccessible { get; }
 }
+
+/// <summary>
+/// 相机连接过程中的状态通知（如断线重连中、已恢复），不依赖 WPF 控件类型。
+/// </summary>
+public sealed record CameraNotice(string Title, string Message, bool IsWarning = false);
 
 public sealed class ScanUpdate
 {
@@ -46,6 +57,10 @@ public sealed class ScanUpdate
 public sealed class CameraQrService
 {
     private const int PreviewWidth = 1600;
+    private const int DisconnectTimeoutLimit = 5;
+    private const int MaxReconnectAttempts = 5;
+    private const int ReconnectDelayMs = 2000;
+    private const string RuntimeEnvName = "MVCAM_COMMON_RUNENV";
 
     private static readonly object SdkLock = new();
     private static bool _sdkReady;
@@ -103,11 +118,13 @@ public sealed class CameraQrService
         var options = new List<CameraOption>();
         foreach (var device in devices)
         {
+            var accessible = DeviceEnumerator.IsDeviceAccessible(device, DeviceAccessMode.AccessExclusive);
             var ip = device is IGigEDeviceInfo gige ? FormatIp(gige.CurrentIp) : string.Empty;
-            var name = string.IsNullOrWhiteSpace(ip)
+            var baseName = string.IsNullOrWhiteSpace(ip)
                 ? $"{device.ModelName} ({device.SerialNumber})"
                 : $"{device.ModelName}  {ip}";
-            options.Add(new CameraOption(device.SerialNumber, name));
+            var name = accessible ? baseName : $"{baseName}（已被占用）";
+            options.Add(new CameraOption(device.SerialNumber, name, accessible));
         }
 
         return options;
@@ -131,111 +148,43 @@ public sealed class CameraQrService
         CancellationToken cancellationToken,
         Func<bool> tryAcquirePublish,
         Action releasePublish,
-        Action<ScanUpdate> publish)
+        Action<ScanUpdate> publish,
+        Action<CameraNotice>? onNotice = null)
     {
         EnsureSdk();
-        using var device = OpenDevice(serialNumber);
-        var grabber = device.StreamGrabber;
-        grabber.SetImageNodeNum(3);
-        var started = grabber.StartGrabbing(StreamGrabStrategy.LatestImageOnly);
-        if (started != MvError.MV_OK)
-        {
-            throw new InvalidOperationException($"海康相机开始取流失败，错误码 0x{started:X8}。");
-        }
-
-        var emptyReads = 0;
-        var lastPreview = DateTime.MinValue;
-        var assessor = new FocusAssessor();
-        var locked = _lockExposure;
-        ApplyExposure(device, locked);
+        var reconnecting = false;
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
-                if (_lockExposure != locked)
+                IDevice device;
+                if (!reconnecting)
                 {
-                    locked = _lockExposure;
-                    ApplyExposure(device, locked);
+                    device = OpenDevice(serialNumber);
+                }
+                else
+                {
+                    device = await ReconnectDeviceAsync(serialNumber, cancellationToken, onNotice)
+                        .ConfigureAwait(false);
+                    onNotice?.Invoke(new CameraNotice(
+                        "相机已重连",
+                        "海康相机已重新连接，已恢复预览并重新应用当前参数。",
+                        IsWarning: false));
                 }
 
-                var grabbed = grabber.GetImageBuffer(1000, out var frame);
-                if (grabbed != MvError.MV_OK || frame?.Image is null)
-                {
-                    emptyReads++;
-                    if (emptyReads >= 8)
-                    {
-                        throw new InvalidOperationException("海康相机已断开，或连续取图超时。请检查网线和网卡 IP。");
-                    }
+                var disconnected = await StreamSessionAsync(
+                    device,
+                    cancellationToken,
+                    tryAcquirePublish,
+                    releasePublish,
+                    publish).ConfigureAwait(false);
 
-                    continue;
+                if (!disconnected || cancellationToken.IsCancellationRequested)
+                {
+                    return;
                 }
 
-                emptyReads = 0;
-                Mat color;
-                try
-                {
-                    color = PrepareGrabBuffer((int)frame.Image.Width, (int)frame.Image.Height);
-                    WriteBgr(frame.Image, color);
-                }
-                finally
-                {
-                    grabber.FreeImageBuffer(frame);
-                }
-
-                lock (_frameLock)
-                {
-                    if (_latestFrame is null
-                        || _latestFrame.Width != color.Width
-                        || _latestFrame.Height != color.Height
-                        || _latestFrame.Type() != color.Type())
-                    {
-                        _latestFrame?.Dispose();
-                        _latestFrame = color.Clone();
-                    }
-                    else
-                    {
-                        color.CopyTo(_latestFrame);
-                    }
-                }
-
-                var now = DateTime.UtcNow;
-                if ((now - lastPreview).TotalMilliseconds < 100 || !tryAcquirePublish())
-                {
-                    await Task.Delay(5, cancellationToken).ConfigureAwait(false);
-                    continue;
-                }
-
-                lastPreview = now;
-                Mat? display = null;
-                FocusUpdate? focus = null;
-                try
-                {
-                    display = CreatePreview(color);
-                    Rect2f? manualRegion;
-                    int focusRegionVersion;
-                    lock (_focusRegionLock)
-                    {
-                        manualRegion = _manualFocusRegion;
-                        focusRegionVersion = _focusRegionVersion;
-                    }
-
-                    if (_focusAssist)
-                    {
-                        focus = assessor.Measure(color, display, manualRegion);
-                    }
-
-                    // 两块 Mat 从这里起归接收方所有。
-                    publish(new ScanUpdate(display, focus, focusRegionVersion));
-                    display = null;
-                    focus = null;
-                }
-                catch
-                {
-                    display?.Dispose();
-                    focus?.Dispose();
-                    releasePublish();
-                    throw;
-                }
+                reconnecting = true;
             }
         }
         catch (OperationCanceledException)
@@ -243,14 +192,213 @@ public sealed class CameraQrService
         }
         finally
         {
-            grabber.StopGrabbing();
-            device.Close();
             _grabBuffer?.Dispose();
             _grabBuffer = null;
             lock (_frameLock)
             {
                 _latestFrame?.Dispose();
                 _latestFrame = null;
+            }
+        }
+    }
+
+    private async Task<IDevice> ReconnectDeviceAsync(
+        string serialNumber,
+        CancellationToken cancellationToken,
+        Action<CameraNotice>? onNotice)
+    {
+        Exception? lastError = null;
+        for (var attempt = 1; attempt <= MaxReconnectAttempts; attempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            onNotice?.Invoke(new CameraNotice(
+                "相机已断开",
+                $"检测到海康相机断线，正在尝试第 {attempt}/{MaxReconnectAttempts} 次重连……",
+                IsWarning: true));
+
+            await Task.Delay(ReconnectDelayMs, cancellationToken).ConfigureAwait(false);
+            try
+            {
+                return OpenDevice(serialNumber);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                lastError = ex;
+            }
+        }
+
+        var detail = lastError is null ? string.Empty : $"最后一次错误：{lastError.Message}";
+        throw new InvalidOperationException(
+            $"海康相机已断开，自动重连 {MaxReconnectAttempts} 次均失败。请检查网线、供电和网卡 IP 后重新开始预览。{detail}");
+    }
+
+    private async Task<bool> StreamSessionAsync(
+        IDevice device,
+        CancellationToken cancellationToken,
+        Func<bool> tryAcquirePublish,
+        Action releasePublish,
+        Action<ScanUpdate> publish)
+    {
+        var disconnected = false;
+        void OnDeviceException(object? sender, DeviceExceptionArgs args)
+        {
+            if (args.MsgType == DeviceExceptionType.DisConnect)
+            {
+                Volatile.Write(ref disconnected, true);
+            }
+        }
+
+        using (device)
+        {
+            var grabber = device.StreamGrabber;
+            device.DeviceExceptionEvent += OnDeviceException;
+            var started = false;
+            try
+            {
+                grabber.SetImageNodeNum(3);
+                var startResult = grabber.StartGrabbing(StreamGrabStrategy.LatestImageOnly);
+                if (startResult != MvError.MV_OK)
+                {
+                    throw new InvalidOperationException($"海康相机开始取流失败，错误码 0x{startResult:X8}。");
+                }
+
+                started = true;
+                var emptyReads = 0;
+                var lastPreview = DateTime.MinValue;
+                var assessor = new FocusAssessor();
+                var locked = _lockExposure;
+                ApplyExposure(device, locked);
+
+                while (!cancellationToken.IsCancellationRequested)
+                {
+                    if (Volatile.Read(ref disconnected))
+                    {
+                        return true;
+                    }
+
+                    if (_lockExposure != locked)
+                    {
+                        locked = _lockExposure;
+                        ApplyExposure(device, locked);
+                    }
+
+                    var grabbed = grabber.GetImageBuffer(1000, out var frame);
+                    if (Volatile.Read(ref disconnected))
+                    {
+                        if (grabbed == MvError.MV_OK && frame is not null)
+                        {
+                            grabber.FreeImageBuffer(frame);
+                        }
+
+                        return true;
+                    }
+
+                    if (grabbed != MvError.MV_OK || frame?.Image is null)
+                    {
+                        emptyReads++;
+                        if (emptyReads >= DisconnectTimeoutLimit)
+                        {
+                            return true;
+                        }
+
+                        continue;
+                    }
+
+                    emptyReads = 0;
+                    Mat color;
+                    try
+                    {
+                        color = PrepareGrabBuffer((int)frame.Image.Width, (int)frame.Image.Height);
+                        WriteBgr(frame.Image, color);
+                    }
+                    finally
+                    {
+                        grabber.FreeImageBuffer(frame);
+                    }
+
+                    lock (_frameLock)
+                    {
+                        if (_latestFrame is null
+                            || _latestFrame.Width != color.Width
+                            || _latestFrame.Height != color.Height
+                            || _latestFrame.Type() != color.Type())
+                        {
+                            _latestFrame?.Dispose();
+                            _latestFrame = color.Clone();
+                        }
+                        else
+                        {
+                            color.CopyTo(_latestFrame);
+                        }
+                    }
+
+                    var now = DateTime.UtcNow;
+                    if ((now - lastPreview).TotalMilliseconds < 100 || !tryAcquirePublish())
+                    {
+                        await Task.Delay(5, cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    lastPreview = now;
+                    Mat? display = null;
+                    FocusUpdate? focus = null;
+                    try
+                    {
+                        display = CreatePreview(color);
+                        Rect2f? manualRegion;
+                        int focusRegionVersion;
+                        lock (_focusRegionLock)
+                        {
+                            manualRegion = _manualFocusRegion;
+                            focusRegionVersion = _focusRegionVersion;
+                        }
+
+                        if (_focusAssist)
+                        {
+                            focus = assessor.Measure(color, display, manualRegion);
+                        }
+
+                        // 两块 Mat 从这里起归接收方所有。
+                        publish(new ScanUpdate(display, focus, focusRegionVersion));
+                        display = null;
+                        focus = null;
+                    }
+                    catch
+                    {
+                        display?.Dispose();
+                        focus?.Dispose();
+                        releasePublish();
+                        throw;
+                    }
+                }
+
+                return false;
+            }
+            finally
+            {
+                device.DeviceExceptionEvent -= OnDeviceException;
+                if (started)
+                {
+                    try
+                    {
+                        grabber.StopGrabbing();
+                    }
+                    catch (MvException)
+                    {
+                    }
+                }
+
+                try
+                {
+                    device.Close();
+                }
+                catch (MvException)
+                {
+                }
             }
         }
     }
@@ -272,11 +420,13 @@ public sealed class CameraQrService
         if (opened != MvError.MV_OK)
         {
             deviceHandle.Close();
+            deviceHandle.Dispose();
             throw new InvalidOperationException($"打开海康相机失败，错误码 0x{opened:X8}。请确认没有被 MVS 客户端占用。");
         }
 
         TrySet(deviceHandle, "TriggerMode", "Off");
         TrySet(deviceHandle, "PixelFormat", "Mono8");
+        ResetFullRoi(deviceHandle);
         if (deviceHandle is IGigEDevice gige
             && gige.GetOptimalPacketSize(out var packetSize) == MvError.MV_OK
             && packetSize > 0)
@@ -285,6 +435,67 @@ public sealed class CameraQrService
         }
 
         return deviceHandle;
+    }
+
+    // 防止相机之前在 MVS 客户端里被设置过局部裁剪（ROI），开始取流前先恢复全分辨率。
+    // GenICam 规范要求先将 OffsetX/OffsetY 归零，才能把 Width/Height 恢复到最大值。
+    private static void ResetFullRoi(IDevice device)
+    {
+        TrySetIntToMin(device, "OffsetX");
+        TrySetIntToMin(device, "OffsetY");
+        TrySetIntToMax(device, "Width");
+        TrySetIntToMax(device, "Height");
+    }
+
+    private static void TrySetIntToMin(IDevice device, string key)
+    {
+        try
+        {
+            if (device.Parameters.GetIntValue(key, out var value) == MvError.MV_OK && value.CurValue != value.Min)
+            {
+                device.Parameters.SetIntValue(key, value.Min);
+            }
+        }
+        catch (MvException)
+        {
+        }
+    }
+
+    private static void TrySetIntToMax(IDevice device, string key)
+    {
+        try
+        {
+            if (device.Parameters.GetIntValue(key, out var value) == MvError.MV_OK)
+            {
+                var target = AlignIntValue(value.Max, value.Min, value.Max, value.Inc);
+                if (value.CurValue != target)
+                {
+                    device.Parameters.SetIntValue(key, target);
+                }
+            }
+        }
+        catch (MvException)
+        {
+        }
+    }
+
+    /// <summary>
+    /// 将整数参数值钳位到 [min, max] 并按步长 inc 向下对齐，满足 GenICam 节点步进要求。
+    /// </summary>
+    public static long AlignIntValue(long target, long min, long max, long inc)
+    {
+        if (max < min)
+        {
+            return min;
+        }
+
+        var clamped = Math.Clamp(target, min, max);
+        if (inc <= 1)
+        {
+            return clamped;
+        }
+
+        return min + ((clamped - min) / inc) * inc;
     }
 
     private static void TrySet(IDevice device, string key, string value)
@@ -370,14 +581,94 @@ public sealed class CameraQrService
             ip & 0xFF);
     }
 
-    private static readonly string[] RuntimeDirectories =
+    private static readonly string[] FallbackRuntimeDirectories =
     [
         @"C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64",
         @"D:\海康相机\MVS\Development\Libraries\win64",
     ];
 
+    /// <summary>
+    /// 按优先级生成海康 MVS 原生运行库的候选目录：优先使用安装 MVS 时自动设置的
+    /// MVCAM_COMMON_RUNENV 环境变量，再回退到常见默认路径。
+    /// </summary>
+    public static IReadOnlyList<string> BuildRuntimeSearchPaths(string? envRunEnv)
+    {
+        var candidates = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void Add(string? candidate)
+        {
+            if (string.IsNullOrWhiteSpace(candidate))
+            {
+                return;
+            }
+
+            var trimmed = candidate.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            if (trimmed.Length > 0 && seen.Add(trimmed))
+            {
+                candidates.Add(trimmed);
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(envRunEnv))
+        {
+            var baseDir = envRunEnv.Trim().TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            Add(Path.Combine(baseDir, "Win64_x64"));
+            Add(baseDir);
+        }
+
+        foreach (var fallback in FallbackRuntimeDirectories)
+        {
+            Add(fallback);
+        }
+
+        return candidates;
+    }
+
+    /// <summary>
+    /// 从候选目录中选出第一个存在且可用（默认要求存在目录，若提供校验器则按校验器判定）的运行库路径。
+    /// </summary>
+    public static string? ResolveRuntimeDirectory(string? envRunEnv, Func<string, bool> directoryExists)
+    {
+        foreach (var path in BuildRuntimeSearchPaths(envRunEnv))
+        {
+            if (directoryExists(path))
+            {
+                return path;
+            }
+        }
+
+        return null;
+    }
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool SetDllDirectory(string lpPathName);
+
+    /// <summary>
+    /// 释放海康 SDK 全局资源；仅在应用程序退出时调用一次。
+    /// </summary>
+    public static void ShutdownSdk()
+    {
+        lock (SdkLock)
+        {
+            if (!_sdkReady)
+            {
+                return;
+            }
+
+            try
+            {
+                SDKSystem.Finalize();
+            }
+            catch
+            {
+            }
+            finally
+            {
+                _sdkReady = false;
+            }
+        }
+    }
 
     private static void EnsureSdk()
     {
@@ -388,10 +679,15 @@ public sealed class CameraQrService
                 return;
             }
 
-            var runtime = RuntimeDirectories.FirstOrDefault(Directory.Exists);
+            var envRunEnv = Environment.GetEnvironmentVariable(RuntimeEnvName);
+            var runtime = ResolveRuntimeDirectory(
+                envRunEnv,
+                dir => Directory.Exists(dir) && File.Exists(Path.Combine(dir, "MvCameraControl.dll")));
+            runtime ??= ResolveRuntimeDirectory(envRunEnv, Directory.Exists);
             if (runtime is null)
             {
-                throw new InvalidOperationException("未找到海康 MVS 运行库。请确认已安装到 D:\\海康相机\\MVS。");
+                throw new InvalidOperationException(
+                    $"未找到海康 MVS 运行库。请确认已安装海康 MVS 客户端，或检查系统环境变量 {RuntimeEnvName}。");
             }
 
             SetDllDirectory(runtime);
