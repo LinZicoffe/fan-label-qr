@@ -153,30 +153,6 @@ public sealed class CameraQrService
     }
 
     /// <summary>
-    /// 兼容旧开关的便捷属性：true 表示锁定曝光，false 表示连续自动。
-    /// </summary>
-    public bool LockExposure
-    {
-        get
-        {
-            lock (_controlLock)
-            {
-                return _controlState.ExposureMode == ExposureControlMode.Locked;
-            }
-        }
-        set
-        {
-            lock (_controlLock)
-            {
-                var mode = value ? ExposureControlMode.Locked : ExposureControlMode.Auto;
-                var remeter = value ? _controlState.RemeterGeneration + 1 : _controlState.RemeterGeneration;
-                _controlState = _controlState with { ExposureMode = mode, RemeterGeneration = remeter };
-                _controlVersion++;
-            }
-        }
-    }
-
-    /// <summary>
     /// 更新期望的相机曝光、增益与 Gamma 控制参数，返回递增后的版本号。
     /// 界面线程写，取流线程在下一帧应用到相机（未在预览时在开始预览时生效）。
     /// </summary>
