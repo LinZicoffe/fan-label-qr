@@ -16,7 +16,8 @@
   App.xaml                           固定 Light 主题
   MainWindow.xaml(.cs)               全部界面和交互（纯 code-behind，无 MVVM 框架）
   Models/QrCodeItem.cs               结果列表项
-  Services/CameraQrService.cs        海康 SDK 封装：枚举、打开、取流、转 Mat、推送预览
+  Services/CameraQrService.cs        海康 SDK 封装：枚举、打开、ROI 复位、断线重连、参数读写、取流、推送预览
+  Services/CameraSettingsStore.cs    相机曝光/增益/Gamma 与对焦开关的本地 JSON 配置持久化
   Services/PhotoQrReader.cs          纯函数：一张照片 → 解码结果 + 标注图
   Services/PhotoSaver.cs             把拍照画面存成图片文件（先编码到内存再写文件）
   Services/FocusAssessor.cs          对焦辅助：找铭牌、裁 1:1 局部、算清晰度
@@ -68,7 +69,7 @@ py -3.11 -m venv .venv
 - 依赖方向是 `MainWindow` → `Services` → 第三方库。`Services` 里不能出现 WPF 控件或 `Dispatcher`（`CameraQrService` 目前只引用 OpenCvSharp 和海康 SDK）。新能力加在 `Services`，`MainWindow` 只负责编排和展示。
 - 相机取流循环、相机枚举、`PhotoQrReader.Read` 都在 `Task.Run` 的后台线程执行，不碰界面对象。帧回传界面的唯一通道是 `publish(ScanUpdate)` → `MainWindow.PublishFrame` → `Dispatcher.BeginInvoke(DispatcherPriority.Render, …)`。
 - 「正在运行」统一用 `_scanTask is { IsCompleted: false }` 判断，停止靠 `_scanCts.Cancel()`（`OnClosing` 也会取消）。`async void` 事件处理在更新界面前先判断 `IsLoaded`。
-- `CameraQrService.FocusAssistEnabled` 和 `LockExposure` 是界面线程写、取流线程读的开关（`volatile` 字段）。取流循环每帧检查 `LockExposure` 并应用，所以预览中切换从下一帧生效，没在预览时在开始预览时生效。
+- `CameraQrService.FocusAssistEnabled` 和 `UpdateCameraControl(...)` 是界面线程写、取流线程读的控制入口（控制状态由 `_controlLock` 和递增版本号保护，避免旧快照回写覆盖当前拖动）。取流循环每帧检查控制版本号并应用，同时定期回传 `CameraParameterSnapshot`。
 
 ### Mat 与 BitmapSource 的所有权
 
@@ -93,10 +94,10 @@ OpenCvSharp 的 `Mat` 持有非托管内存。写错不会产生编译错误，�
 ## 海康 SDK（MVS）
 
 - `MvCameraControl.Net.Standard` NuGet 包只带托管程序集，原生 `MvCameraControl.dll` 等来自本机安装的 MVS 运行库。
-- 调用任何 `MvCameraControl` API 之前必须先执行 `CameraQrService.EnsureSdk()`。它依次探测 `C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64` 和 `D:\海康相机\MVS\Development\Libraries\win64`，调用 `SetDllDirectory` 并追加 `PATH` 后执行 `SDKSystem.Initialize()`，全程只执行一次。新增 SDK 调用要复用它，不要另外初始化。
-- 只枚举 GigE 相机（`DeviceTLayerType.MvGigEDevice`）并按序列号打开，不支持 USB 相机。
-- 打开后的固定设置：`TriggerMode=Off`、`PixelFormat=Mono8`、`GevSCPSPacketSize` 取最优值、`SetImageNodeNum(3)`。曝光和增益在开始取流后按 `LockExposure` 设置：`Continuous`（连续自动，会随背景明暗起伏）或 `Once`（测光一次后保持）。相机不支持的参数由 `TrySet` 静默跳过。
-- 相机被 MVS 客户端占用时打开失败；连续 8 次取图超时视为断线并抛异常。SDK 错误统一写成带 `0x{code:X8}` 错误码的中文信息。
+- 调用任何 `MvCameraControl` API 之前必须先执行 `CameraQrService.EnsureSdk()`。它优先探测系统环境变量 `MVCAM_COMMON_RUNENV`（依次检查其 `Win64_x64` 子目录与自身），再回退 `C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64` 和 `D:\海康相机\MVS\Development\Libraries\win64`，调用 `SetDllDirectory` 并追加 `PATH` 后执行 `SDKSystem.Initialize()`，全程只执行一次；进程退出时由 `App.OnExit` 调用 `CameraQrService.ShutdownSdk()` 执行 `SDKSystem.Finalize()`。新增 SDK 调用要复用它，不要另外初始化。
+- 只枚举 GigE 相机（`DeviceTLayerType.MvGigEDevice`）并按序列号打开，枚举时调用 `DeviceEnumerator.IsDeviceAccessible(..., AccessExclusive)` 标注是否被占用，不支持 USB 相机。
+- 打开后的固定设置：`TriggerMode=Off`、`PixelFormat=Mono8`、按先 `OffsetX/OffsetY` 归零再 `Width/Height` 取步长对齐最大值的顺序复位全分辨率 ROI、`GevSCPSPacketSize` 取最优值、`SetImageNodeNum(3)`。曝光、增益与 Gamma 在取流循环中通过 `UpdateCameraControl` 按需应用（`Auto` / `Locked` / `Manual` + `GammaEnable`/`GammaSelector`/`Gamma`），相机不支持的参数由 `TrySet*` 静默跳过。
+- 相机被 MVS 客户端占用时打开失败；预览期间订阅 `IDevice.DeviceExceptionEvent` 监听断线，并结合连续 5 次取图超时触发自动重连（最多重试 5 次、每次间隔 2 秒，重连后恢复参数继续取流）。SDK 错误统一写成带 `0x{code:X8}` 错误码的中文信息。
 - `ToBgr` 只支持 Mono8 和 BGR8 两种像素格式。
 
 ## 识别算法：C# 与 Python 要保持一致
