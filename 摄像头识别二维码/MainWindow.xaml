@@ -16,7 +16,8 @@
     WindowBackdropType="Mica"
     WindowCornerPreference="Round"
     Background="Transparent"
-    Loaded="MainWindow_Loaded">
+    Loaded="MainWindow_Loaded"
+    PreviewKeyDown="MainWindow_PreviewKeyDown">
     <ui:FluentWindow.Resources>
         <SolidColorBrush x:Key="TrackedBrush" Color="#4FC3F7" />
         <SolidColorBrush x:Key="WarnBrush" Color="#F0A030" />
@@ -42,20 +43,43 @@
                         <Image
                             x:Name="PreviewImage"
                             Stretch="Uniform"
-                            RenderOptions.BitmapScalingMode="LowQuality" />
+                            RenderOptions.BitmapScalingMode="LowQuality"
+                            SizeChanged="PreviewImage_SizeChanged" />
                         <TextBlock
                             x:Name="PreviewPlaceholder"
                             Text="摄像头未开启"
                             HorizontalAlignment="Center"
                             VerticalAlignment="Center"
                             Foreground="White"
-                            FontSize="16" />
-                        <Canvas>
+                            FontSize="16"
+                            IsHitTestVisible="False" />
+                        <Canvas
+                            x:Name="FocusCanvas"
+                            Background="Transparent"
+                            ClipToBounds="True"
+                            MouseLeftButtonDown="FocusCanvas_MouseLeftButtonDown"
+                            MouseMove="FocusCanvas_MouseMove"
+                            MouseLeftButtonUp="FocusCanvas_MouseLeftButtonUp"
+                            MouseRightButtonUp="FocusCanvas_MouseRightButtonUp"
+                            MouseLeave="FocusCanvas_MouseLeave"
+                            LostMouseCapture="FocusCanvas_LostMouseCapture"
+                            SizeChanged="PreviewImage_SizeChanged">
                             <Rectangle
                                 x:Name="FocusOutline"
                                 StrokeThickness="2"
                                 RadiusX="2"
                                 RadiusY="2"
+                                IsHitTestVisible="False"
+                                Visibility="Collapsed" />
+                            <Rectangle
+                                x:Name="FocusDragOutline"
+                                Stroke="{StaticResource TrackedBrush}"
+                                Fill="#264FC3F7"
+                                StrokeThickness="2"
+                                StrokeDashArray="4,3"
+                                RadiusX="2"
+                                RadiusY="2"
+                                IsHitTestVisible="False"
                                 Visibility="Collapsed" />
                         </Canvas>
                         <Border
@@ -94,11 +118,42 @@
                                         Background="{StaticResource TrackedBrush}"
                                         CornerRadius="3" />
                                 </Border>
-                                <Image
-                                    x:Name="FocusImage"
+                                <Border
                                     Width="320"
                                     Height="240"
-                                    RenderOptions.BitmapScalingMode="NearestNeighbor" />
+                                    Background="#FF111111"
+                                    CornerRadius="4"
+                                    ClipToBounds="True">
+                                    <Image
+                                        x:Name="FocusImage"
+                                        Width="320"
+                                        Height="240"
+                                        Stretch="Uniform"
+                                        RenderOptions.BitmapScalingMode="NearestNeighbor" />
+                                </Border>
+                                <DockPanel Margin="0,8,0,0" LastChildFill="True">
+                                    <ui:Button
+                                        x:Name="ResetFocusRegionButton"
+                                        DockPanel.Dock="Right"
+                                        Content="恢复自动"
+                                        Padding="8,2"
+                                        FontSize="12"
+                                        Foreground="White"
+                                        Background="#2EFFFFFF"
+                                        BorderBrush="#4DFFFFFF"
+                                        MouseOverBackground="#4DFFFFFF"
+                                        MouseOverBorderBrush="#80FFFFFF"
+                                        PressedBackground="#66FFFFFF"
+                                        PressedForeground="White"
+                                        Visibility="Collapsed"
+                                        Click="ResetFocusRegionButton_Click" />
+                                    <TextBlock
+                                        x:Name="FocusModeText"
+                                        Text="左键拖框可指定放大区域"
+                                        Foreground="#B0FFFFFF"
+                                        FontSize="12"
+                                        VerticalAlignment="Center" />
+                                </DockPanel>
                             </StackPanel>
                         </Border>
                     </Grid>
@@ -156,21 +211,175 @@
                             IsEnabled="False"
                             Click="ResumeButton_Click" />
                     </UniformGrid>
-                    <UniformGrid Columns="2" Margin="0,0,0,12">
+                    <Grid Margin="0,0,0,10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
                         <ui:ToggleSwitch
                             x:Name="FocusAssistSwitch"
+                            Grid.Column="0"
                             Content="对焦辅助"
                             IsChecked="True"
-                            ToolTip="在预览上显示取样处的原始像素和清晰度。越大越清晰，70 以上识别比较稳妥；转对焦环时找最高点。"
+                            VerticalAlignment="Center"
+                            Margin="0,0,12,0"
+                            ToolTip="在预览上显示取样处的放大画面和清晰度。越大越清晰，70 以上识别比较稳妥；转对焦环时找最高点。画面上按住左键拖框可手动指定区域，右键恢复自动。"
                             Checked="FocusAssistSwitch_Changed"
                             Unchecked="FocusAssistSwitch_Changed" />
-                        <ui:ToggleSwitch
-                            x:Name="ExposureLockSwitch"
-                            Content="锁定曝光"
-                            ToolTip="相机自动测光一次后保持曝光和增益不变，画面里亮背景的多少不再影响亮度。关闭再打开可以重新测光。"
-                            Checked="ExposureLockSwitch_Changed"
-                            Unchecked="ExposureLockSwitch_Changed" />
-                    </UniformGrid>
+                        <DockPanel Grid.Column="1" VerticalAlignment="Center">
+                            <TextBlock
+                                DockPanel.Dock="Left"
+                                Text="曝光"
+                                VerticalAlignment="Center"
+                                Margin="0,0,8,0" />
+                            <ComboBox
+                                x:Name="ExposureModeCombo"
+                                SelectedIndex="0"
+                                ToolTip="自动：连续自动调节曝光和增益；锁定：自动测光一次后保持不变；手动：自行设定曝光时间与增益，防止铭牌过曝。"
+                                SelectionChanged="ExposureModeCombo_SelectionChanged">
+                                <ComboBoxItem Content="自动曝光" Tag="Auto" />
+                                <ComboBoxItem Content="锁定曝光" Tag="Locked" />
+                                <ComboBoxItem Content="手动调节" Tag="Manual" />
+                            </ComboBox>
+                        </DockPanel>
+                    </Grid>
+                    <Expander
+                        x:Name="CameraParamsExpander"
+                        Margin="0,0,0,12"
+                        Padding="10,8"
+                        IsExpanded="False">
+                        <Expander.Header>
+                            <DockPanel LastChildFill="True">
+                                <TextBlock
+                                    x:Name="ParamsSummaryText"
+                                    DockPanel.Dock="Right"
+                                    Text="未连接"
+                                    Opacity="0.72"
+                                    FontSize="12"
+                                    VerticalAlignment="Center"
+                                    Margin="8,0,0,0" />
+                                <TextBlock
+                                    Text="曝光与画质参数"
+                                    FontWeight="SemiBold"
+                                    VerticalAlignment="Center" />
+                            </DockPanel>
+                        </Expander.Header>
+                        <StackPanel>
+                            <DockPanel Margin="0,2,0,2">
+                                <TextBlock
+                                    DockPanel.Dock="Left"
+                                    Text="曝光时间"
+                                    VerticalAlignment="Center" />
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBox
+                                        x:Name="ExposureInput"
+                                        Width="86"
+                                        Padding="6,3"
+                                        TextAlignment="Right"
+                                        IsEnabled="False"
+                                        KeyDown="ParameterInput_KeyDown"
+                                        LostFocus="ExposureInput_LostFocus" />
+                                    <TextBlock
+                                        Text="µs"
+                                        VerticalAlignment="Center"
+                                        Opacity="0.75"
+                                        Margin="4,0,0,0" />
+                                </StackPanel>
+                            </DockPanel>
+                            <Slider
+                                x:Name="ExposureSlider"
+                                Minimum="1.176"
+                                Maximum="6.0"
+                                Value="4.0"
+                                IsEnabled="False"
+                                Margin="0,0,0,8"
+                                ToolTip="手动模式下可拖动调节曝光时间（对数刻度），也可在右侧直接输入微秒数值。"
+                                ValueChanged="ExposureSlider_ValueChanged"
+                                PreviewMouseLeftButtonUp="ParameterSlider_CommitSave"
+                                LostMouseCapture="ParameterSlider_CommitSave"
+                                KeyUp="ParameterSlider_CommitSave" />
+
+                            <DockPanel Margin="0,0,0,2">
+                                <TextBlock
+                                    DockPanel.Dock="Left"
+                                    Text="增益"
+                                    VerticalAlignment="Center" />
+                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBox
+                                        x:Name="GainInput"
+                                        Width="86"
+                                        Padding="6,3"
+                                        TextAlignment="Right"
+                                        IsEnabled="False"
+                                        KeyDown="ParameterInput_KeyDown"
+                                        LostFocus="GainInput_LostFocus" />
+                                    <TextBlock
+                                        Text="dB"
+                                        VerticalAlignment="Center"
+                                        Opacity="0.75"
+                                        Margin="4,0,0,0" />
+                                </StackPanel>
+                            </DockPanel>
+                            <Slider
+                                x:Name="GainSlider"
+                                Minimum="0"
+                                Maximum="20"
+                                Value="0"
+                                IsEnabled="False"
+                                Margin="0,0,0,8"
+                                ToolTip="手动模式下可调节增益（放大信号）。增益过高会增加画面噪点，优先调灯光和曝光时间。"
+                                ValueChanged="GainSlider_ValueChanged"
+                                PreviewMouseLeftButtonUp="ParameterSlider_CommitSave"
+                                LostMouseCapture="ParameterSlider_CommitSave"
+                                KeyUp="ParameterSlider_CommitSave" />
+
+                            <DockPanel Margin="0,0,0,2">
+                                <CheckBox
+                                    x:Name="GammaCheckBox"
+                                    DockPanel.Dock="Left"
+                                    Content="Gamma 校正"
+                                    VerticalAlignment="Center"
+                                    ToolTip="启用后可调节中间灰阶曲线：小于 1.0 提亮暗部，大于 1.0 压暗灰底、增强黑白对比。"
+                                    Checked="GammaCheckBox_Changed"
+                                    Unchecked="GammaCheckBox_Changed" />
+                                <TextBlock
+                                    x:Name="GammaValueText"
+                                    DockPanel.Dock="Right"
+                                    Text="1.00"
+                                    Opacity="0.8"
+                                    VerticalAlignment="Center" />
+                            </DockPanel>
+                            <Slider
+                                x:Name="GammaSlider"
+                                Minimum="0.1"
+                                Maximum="4.0"
+                                Value="1.0"
+                                SmallChange="0.05"
+                                LargeChange="0.2"
+                                IsEnabled="False"
+                                Margin="0,0,0,8"
+                                ValueChanged="GammaSlider_ValueChanged"
+                                PreviewMouseLeftButtonUp="ParameterSlider_CommitSave"
+                                LostMouseCapture="ParameterSlider_CommitSave"
+                                KeyUp="ParameterSlider_CommitSave" />
+
+                            <UniformGrid Columns="2">
+                                <ui:Button
+                                    x:Name="RemeterButton"
+                                    Content="重新测光"
+                                    Margin="0,0,6,0"
+                                    IsEnabled="False"
+                                    ToolTip="在锁定曝光模式下重新自动测光一次并锁定。"
+                                    Click="RemeterButton_Click" />
+                                <ui:Button
+                                    x:Name="ResetParamsButton"
+                                    Content="恢复默认"
+                                    Margin="6,0,0,0"
+                                    ToolTip="将曝光模式、增益和 Gamma 恢复为默认设置并保存。"
+                                    Click="ResetParamsButton_Click" />
+                            </UniformGrid>
+                        </StackPanel>
+                    </Expander>
                     <ui:InfoBar
                         x:Name="StatusBar"
                         Title="正在搜索海康相机"

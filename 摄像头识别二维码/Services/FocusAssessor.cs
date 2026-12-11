@@ -7,16 +7,17 @@ namespace 摄像头识别二维码.Services;
 /// </summary>
 public sealed class FocusUpdate : IDisposable
 {
-    public FocusUpdate(Mat crop, Rect2f sampleRegion, Rect2f? labelRegion, double score)
+    public FocusUpdate(Mat crop, Rect2f sampleRegion, Rect2f? labelRegion, double score, bool isManual = false)
     {
         Crop = crop;
         SampleRegion = sampleRegion;
         LabelRegion = labelRegion;
         Score = score;
+        IsManual = isManual;
     }
 
     /// <summary>
-    /// 原始画面的 1:1 裁剪。
+    /// 原始画面的局部裁剪；手动框选区域大于放大窗尺寸时会等比缩小到放大窗内。
     /// </summary>
     public Mat Crop { get; }
 
@@ -26,7 +27,7 @@ public sealed class FocusUpdate : IDisposable
     public Rect2f SampleRegion { get; }
 
     /// <summary>
-    /// 评分所用的铭牌在整幅画面里的归一化位置；没有可用的铭牌位置时为 null，这时改用画面中心评分。
+    /// 自动模式下评分所用的铭牌在整幅画面里的归一化位置；手动框选或没有可用铭牌时为 null。
     /// </summary>
     public Rect2f? LabelRegion { get; }
 
@@ -34,6 +35,11 @@ public sealed class FocusUpdate : IDisposable
     /// 清晰度，0~100，越大越清晰。70 以上识别比较稳妥，55 以下多半识别不了。
     /// </summary>
     public double Score { get; }
+
+    /// <summary>
+    /// 本帧是否使用了用户手动框选的区域。
+    /// </summary>
+    public bool IsManual { get; }
 
     public void Dispose() => Crop.Dispose();
 }
@@ -49,6 +55,7 @@ public sealed class FocusAssessor
     public const int CropHeight = 240;
 
     private const int ScoreSize = 256;
+    private const int MinManualSide = 16;
     private const double KeepLastLabelSeconds = 3;
 
     private const int HoldFrames = 5;
@@ -59,8 +66,26 @@ public sealed class FocusAssessor
     private int _pendingCount;
     private DateTime _lastLabelSeen = DateTime.MinValue;
 
-    public FocusUpdate Measure(Mat frame, Mat preview)
+    public FocusUpdate Measure(Mat frame, Mat preview, Rect2f? manualRegion = null)
     {
+        if (manualRegion is { } manual)
+        {
+            // 手动框选期间清掉自动跟踪缓存，避免恢复自动时短暂跳回旧铭牌位置。
+            ResetTracking();
+            var rect = ResolveManualRect(frame, manual);
+            var manualCrop = CropRegion(frame, rect);
+            try
+            {
+                var manualScore = ScoreRegion(frame, rect);
+                return new FocusUpdate(manualCrop, ToNormalized(rect, frame), null, manualScore, isManual: true);
+            }
+            catch
+            {
+                manualCrop.Dispose();
+                throw;
+            }
+        }
+
         var labelRegion = FindLabelRegion(preview);
         var centerX = frame.Width / 2.0;
         var centerY = frame.Height / 2.0;
@@ -111,11 +136,17 @@ public sealed class FocusAssessor
             return recent;
         }
 
+        ResetTracking();
+        return null;
+    }
+
+    private void ResetTracking()
+    {
         _lastLabelRegion = null;
         _lastSharpPoint = null;
         _pendingPoint = null;
         _pendingCount = 0;
-        return null;
+        _lastLabelSeen = DateTime.MinValue;
     }
 
     // 圆边、大字和二维码的对比度差不多，每帧的最高点会在这几处之间跳。
@@ -201,6 +232,57 @@ public sealed class FocusAssessor
         return new Point2f((x + peak.X) / (float)preview.Width, (y + peak.Y) / (float)preview.Height);
     }
 
+    // 把归一化框换算成原始画面里的像素矩形，并保证不小于最小边长、不超出画面。
+    private static Rect ResolveManualRect(Mat frame, Rect2f manual)
+    {
+        var left = Math.Clamp(manual.X, 0f, 1f);
+        var top = Math.Clamp(manual.Y, 0f, 1f);
+        var right = Math.Clamp(manual.X + manual.Width, 0f, 1f);
+        var bottom = Math.Clamp(manual.Y + manual.Height, 0f, 1f);
+        if (right < left)
+        {
+            (left, right) = (right, left);
+        }
+
+        if (bottom < top)
+        {
+            (top, bottom) = (bottom, top);
+        }
+
+        var x1 = (int)Math.Floor(left * frame.Width);
+        var y1 = (int)Math.Floor(top * frame.Height);
+        var x2 = (int)Math.Ceiling(right * frame.Width);
+        var y2 = (int)Math.Ceiling(bottom * frame.Height);
+
+        var minWidth = Math.Min(MinManualSide, frame.Width);
+        var minHeight = Math.Min(MinManualSide, frame.Height);
+        var width = Math.Clamp(x2 - x1, minWidth, frame.Width);
+        var height = Math.Clamp(y2 - y1, minHeight, frame.Height);
+        var centerX = (x1 + x2) / 2.0;
+        var centerY = (y1 + y2) / 2.0;
+        var x = Math.Clamp((int)Math.Round(centerX - width / 2.0), 0, frame.Width - width);
+        var y = Math.Clamp((int)Math.Round(centerY - height / 2.0), 0, frame.Height - height);
+        return new Rect(x, y, width, height);
+    }
+
+    // 裁剪手动框选区域：小于等于放大窗时保留原始像素供界面清晰放大，
+    // 大于放大窗时按区域平均等比缩小到放大窗内，避免大图直接邻近采样产生锯齿。
+    private static Mat CropRegion(Mat frame, Rect rect)
+    {
+        using var view = new Mat(frame, rect);
+        if (rect.Width <= CropWidth && rect.Height <= CropHeight)
+        {
+            return view.Clone();
+        }
+
+        var scale = Math.Min((double)CropWidth / rect.Width, (double)CropHeight / rect.Height);
+        var width = Math.Max(1, (int)Math.Round(rect.Width * scale));
+        var height = Math.Max(1, (int)Math.Round(rect.Height * scale));
+        var resized = new Mat();
+        Cv2.Resize(view, resized, new Size(width, height), 0, 0, InterpolationFlags.Area);
+        return resized;
+    }
+
     // 以给定点为中心裁固定大小的局部；靠近画面边缘时整体向内挪，不超出画面。
     private static Mat Crop(Mat frame, double centerX, double centerY, out Rect rect)
     {
@@ -229,11 +311,37 @@ public sealed class FocusAssessor
         Cv2.CvtColor(view, gray, ColorConversionCodes.BGR2GRAY);
         using var small = new Mat();
         Cv2.Resize(gray, small, new Size(ScoreSize, ScoreSize), 0, 0, InterpolationFlags.Area);
-        Cv2.GaussianBlur(small, small, new Size(0, 0), 1.0);
+        return ComputeSharpnessScore(small);
+    }
+
+    // 对手动框选区域评分：超过 ScoreSize 时保持宽高比缩小，不超过时直接用原始像素，避免放大引入虚假边缘。
+    private static double ScoreRegion(Mat frame, Rect region)
+    {
+        using var view = new Mat(frame, region);
+        using var gray = new Mat();
+        Cv2.CvtColor(view, gray, ColorConversionCodes.BGR2GRAY);
+        var maxSide = Math.Max(gray.Width, gray.Height);
+        if (maxSide <= ScoreSize)
+        {
+            return ComputeSharpnessScore(gray);
+        }
+
+        var scale = ScoreSize / (double)maxSide;
+        var width = Math.Max(8, (int)Math.Round(gray.Width * scale));
+        var height = Math.Max(8, (int)Math.Round(gray.Height * scale));
+        using var small = new Mat();
+        Cv2.Resize(gray, small, new Size(width, height), 0, 0, InterpolationFlags.Area);
+        return ComputeSharpnessScore(small);
+    }
+
+    private static double ComputeSharpnessScore(Mat gray)
+    {
+        using var smooth = new Mat();
+        Cv2.GaussianBlur(gray, smooth, new Size(0, 0), 1.0);
         using var laplacian = new Mat();
-        Cv2.Laplacian(small, laplacian, MatType.CV_64F);
+        Cv2.Laplacian(smooth, laplacian, MatType.CV_64F);
         Cv2.MeanStdDev(laplacian, out _, out var deviation);
-        Cv2.MeanStdDev(small, out var brightness, out _);
+        Cv2.MeanStdDev(smooth, out var brightness, out _);
         var sharpness = deviation.Val0 * deviation.Val0 / Math.Max(1.0, brightness.Val0 * brightness.Val0);
         return Math.Clamp((Math.Log10(Math.Max(sharpness, 1e-6)) + 4.0) / 1.9 * 100.0, 0.0, 100.0);
     }
