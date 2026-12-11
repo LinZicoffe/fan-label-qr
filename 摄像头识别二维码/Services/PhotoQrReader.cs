@@ -477,6 +477,13 @@ public static class PhotoQrReader
 
     private static void Draw(Mat image, IReadOnlyList<LocatedCode> codes)
     {
+        // 按图像长边自适应缩放线宽与字号（以 1600px 预览宽为基准），避免高分辨率原图缩放到界面显示时标注过细。
+        var scale = Math.Max(1.0, Math.Max(image.Width, image.Height) / 1600.0);
+        var boxThickness = Math.Max(3, (int)Math.Round(3.5 * scale));
+        var fontScale = 0.9 * scale;
+        var textThickness = Math.Max(2, (int)Math.Round(2.2 * scale));
+        var textMargin = Math.Max(8, (int)Math.Round(10 * scale));
+
         for (var i = 0; i < codes.Count; i++)
         {
             var corners = codes[i].Corners;
@@ -491,16 +498,29 @@ public static class PhotoQrReader
                     (int)Math.Round(Math.Clamp(point.Y, 0, image.Height - 1))))
                 .ToArray();
             var color = BoxColors[i % BoxColors.Length];
-            Cv2.Polylines(image, [polygon], true, color, 3, LineTypes.AntiAlias);
+            Cv2.Polylines(image, [polygon], true, color, boxThickness, LineTypes.AntiAlias);
+
             var top = polygon.OrderBy(point => point.Y).ThenBy(point => point.X).First();
+            var label = (i + 1).ToString();
+            var textSize = Cv2.GetTextSize(
+                label,
+                HersheyFonts.HersheySimplex,
+                fontScale,
+                textThickness,
+                out var baseline);
+            var maxX = Math.Max(textMargin, image.Width - textSize.Width - textMargin);
+            var textX = Math.Clamp(top.X, textMargin, maxX);
+            var minY = textSize.Height + textMargin;
+            var maxY = Math.Max(minY, image.Height - baseline - textMargin);
+            var textY = Math.Clamp(top.Y - textMargin, minY, maxY);
             Cv2.PutText(
                 image,
-                (i + 1).ToString(),
-                new Point(top.X, Math.Max(24, top.Y - 8)),
+                label,
+                new Point(textX, textY),
                 HersheyFonts.HersheySimplex,
-                0.8,
+                fontScale,
                 color,
-                2,
+                textThickness,
                 LineTypes.AntiAlias);
         }
     }
